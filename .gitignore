@@ -1,3 +1,68 @@
+# Python / build artifacts
 __pycache__/
-*.pyc
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
 build/
+dist/
+*.egg-info/
+*.offline
+
+# Virtual environments
+.venv/
+venv/
+env/
+ENV/
+conda-env/
+
+# IDE / OS files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/*
+!.vscode/settings.json
+
+# Local logs and temporary files
+*.log
+error.corrected.txt
+tmp/
+temp/
+
+# Generated experiment outputs
+results/
+generated_samples/
+saved_fm_models/
+saved_proxies/
+training.log
+completed.log
+failures.log
+*.zip
+
+# Large benchmark/data folders.
+# Keep these outside GitHub or publish them as Kaggle/GitHub Release artifacts.
+offline_moo/
+experiments/offline_moo/
+
+# Large numeric/model artifacts anywhere in the repo
+*.npy
+*.npz
+*.pt
+*.pth
+*.pkl
+*.pickle
+*.model
+*.ckpt
+*.fxout
+*.pdb
+*.dat
+
+# But keep small packaged example data if you intentionally want examples to work
+!examples/data/
+!examples/data/*.npy
+
+# Notebook checkpoints
+.ipynb_checkpoints/

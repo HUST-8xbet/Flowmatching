@@ -63,6 +63,7 @@ class Task(Problem):
         self.num_classes_on_each_position = x_upper_bound.copy().tolist()
         self.soft_interpolation = soft_interpolation
         self.nadir_point = nadir_point
+        param1 = param2 = param3 = param4 = None
 
         # Handle the discrete features
         if self.is_discrete is not None and self.is_discrete:

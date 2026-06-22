@@ -9,7 +9,6 @@ from typing import Callable, List, Tuple
 import numpy as np
 import torch
 import torch.nn as nn
-from pymoo.util.ref_dirs import get_reference_directions
 from tqdm import tqdm
 
 from paretoflow.flow import train_flow_matching
@@ -28,6 +27,28 @@ from paretoflow.utils import (
 )
 
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+class SoftCrossover(nn.Module):
+    """Parameter-free attention over particles with nearby objective weights."""
+
+    def __init__(self, temperature: float = 0.25):
+        super().__init__()
+        self.temperature = temperature
+
+    def forward(
+        self,
+        values: torch.Tensor,
+        losses: torch.Tensor,
+        neighborhood_indices: torch.Tensor,
+        blend: float,
+    ) -> torch.Tensor:
+        neighbor_values = values[neighborhood_indices]
+        neighbor_losses = losses[neighborhood_indices]
+        attention = torch.softmax(
+            -neighbor_losses / max(self.temperature, 1e-6), dim=1
+        )
+        mixed = torch.sum(attention.unsqueeze(-1) * neighbor_values, dim=1)
+        return (1.0 - blend) * values + blend * mixed
 
 
 class ParetoFlow:
@@ -230,38 +251,39 @@ class ParetoFlow:
     # Get Objectives Weights and Number of Samples we want to generate
     @classmethod
     def _calculate_objectives_weights(
-        cls, M: int, num_solutions: int
+        cls, M: int, num_solutions: int, seed: int = 0
     ) -> Tuple[torch.Tensor, int]:
         """
-        Get weights for each objective, number of objectives is equal to number of classifiers
-        n_partitions is equal to the number of samples we want to generate,
-        because we want to generate a batch of
-        samples to maximize different objectives, so that can maximize the hypervolume
-        len(objectives_weights) = combination(M + n_partitions - 1, n_partitions)
-        where M is the number of objectives
-
-        M: the number of objectives
-        num_solutions: the number of new solutions we want to keep in the final pareto set
-        the number of samples needed to generate should be larger than or equal to num_solutions
-        return: objective weights, the number of samples we want to generate
+        Generate exactly ``num_solutions`` low-discrepancy directions on the
+        objective simplex. Extreme directions are included explicitly.
         """
-        # len(objectives_weights) = combination(M + n_partitions - 1, n_partitions)
-        # where M is the number of objectives
-        # We hope the len(objectives_weights) is equal to batch_size or larger than batch_size
-        n_partitions = 1
-        while True:
-            if math.comb(M + n_partitions - 1, n_partitions) >= 400:
-                break
-            n_partitions += 1
-        objectives_weights = get_reference_directions(
-            "uniform", M, n_partitions=n_partitions
-        )
-        batch_size = objectives_weights.shape[0]
+        if M < 1:
+            raise ValueError("M must be positive")
+        if num_solutions < 1:
+            raise ValueError("num_solutions must be positive")
 
-        # shape: (batch_size, len(classifiers))
-        objectives_weights = torch.tensor(objectives_weights).to(device)
+        n_extreme = min(M, num_solutions)
+        extremes = torch.eye(M, dtype=torch.float32)[:n_extreme]
+        n_interior = num_solutions - n_extreme
 
-        return objectives_weights, batch_size
+        if n_interior:
+            engine = torch.quasirandom.SobolEngine(
+                dimension=M, scramble=True, seed=seed
+            )
+            draw_count = 1 << math.ceil(math.log2(n_interior))
+            uniform = engine.draw_base2(int(math.log2(draw_count)))[:n_interior]
+            uniform = uniform.clamp(
+                torch.finfo(uniform.dtype).eps,
+                1.0 - torch.finfo(uniform.dtype).eps,
+            )
+            exponential = -torch.log(uniform)
+            interior = exponential / exponential.sum(dim=1, keepdim=True)
+            objectives_weights = torch.cat((extremes, interior), dim=0)
+        else:
+            objectives_weights = extremes
+
+        objectives_weights = objectives_weights.to(device)
+        return objectives_weights, num_solutions
 
     @classmethod
     def _calculate_angles(cls, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
@@ -287,17 +309,31 @@ class ParetoFlow:
         adaptive: whether to use the adaptive time steps
         return: the time steps and the step size
         """
+        if T < 1:
+            raise ValueError("T must be at least 1")
         if adaptive:
-            ts1 = torch.linspace(0.0, t_threshold, int(T * (1 - t_threshold)))
-            ts2 = torch.linspace(t_threshold, 1.0, T - int(T * (1 - t_threshold)))
-            ts = torch.cat((ts1, ts2))
-            assert ts.shape[0] == T
-            delta_t1 = (
-                ts1[1] - ts1[0] if ts1.shape[0] > 1 else 1.0
-            )  # Handle the case when t_threshold = 1
+            threshold = min(max(t_threshold, 0.0), 1.0)
+            if threshold == 0.0 or threshold == 1.0:
+                ts = torch.linspace(0.0, 1.0, T + 1)
+                d_t = ts[1] - ts[0]
+
+                def delta_t(t):
+                    return d_t
+
+                return ts, delta_t
+
+            first_steps = min(max(int(round(T * threshold)), 1), T)
+            second_steps = T - first_steps
+            ts1 = torch.linspace(0.0, threshold, first_steps + 1)
+            if second_steps:
+                ts2 = torch.linspace(threshold, 1.0, second_steps + 1)[1:]
+                ts = torch.cat((ts1, ts2))
+            else:
+                ts = ts1
+            delta_t1 = ts1[1] - ts1[0]
             delta_t2 = (
-                ts2[1] - ts2[0] if ts2.shape[0] > 1 else delta_t1
-            )  # Handle the case when t_threshold = 0
+                ts2[0] - ts1[-1] if second_steps else delta_t1
+            )
 
             def delta_t(t):
                 if t < t_threshold:
@@ -306,7 +342,7 @@ class ParetoFlow:
 
             return ts, delta_t
         else:
-            ts = torch.linspace(0.0, 1.0, T)
+            ts = torch.linspace(0.0, 1.0, T + 1)
             d_t = ts[1] - ts[0]
 
             def delta_t(t):
@@ -564,18 +600,26 @@ class ParetoFlow:
                     unique_solutions.append(solution)
         return unique_solutions
 
-    def _sample_base(self, x_1: torch.Tensor) -> torch.Tensor:
+    def _sample_base(self, x_1: torch.Tensor, seed: int = 0) -> torch.Tensor:
         """
         Sample from the base distribution
         :param x_1: torch.Tensor: the input tensor
         :return: torch.Tensor: the output tensor
         """
-        # Gaussian base distribution
-        return torch.randn_like(x_1)
+        n, dimension = x_1.shape
+        engine = torch.quasirandom.SobolEngine(
+            dimension=dimension, scramble=True, seed=seed
+        )
+        draw_count = 1 << math.ceil(math.log2(n))
+        uniform = engine.draw_base2(int(math.log2(draw_count)))[:n]
+        uniform = uniform.to(device=x_1.device, dtype=x_1.dtype)
+        eps = torch.finfo(uniform.dtype).eps
+        uniform = uniform.clamp(eps, 1.0 - eps)
+        return math.sqrt(2.0) * torch.erfinv(2.0 * uniform - 1.0)
 
     def sample(
         self,
-        T: int = 1000,
+        T: int = 10,
         O: int = 5,
         K: int = 0,
         num_solutions: int = 256,
@@ -585,6 +629,11 @@ class ParetoFlow:
         t_threshold: float = 0.8,
         adaptive: bool = False,
         gamma: float = 2.0,
+        sobol_seed: int = 0,
+        crossover_strength: float = 0.1,
+        mutation_rate: float = 0.1,
+        mutation_scale: float = 0.03,
+        mutation_patience: int = 2,
     ) -> List[torch.Tensor]:
         """
         T: the number of steps to generate the samples
@@ -599,8 +648,20 @@ class ParetoFlow:
         t_threshold: the threshold to switch the sampling method
         adaptive: whether to use the adaptive time steps
         gamma: the gamma parameter
+        sobol_seed: seed used to scramble both Sobol sequences
+        crossover_strength: residual strength of neighborhood attention
+        mutation_rate: maximum fraction of weights mutated in one step
+        mutation_scale: standard deviation of weight mutation
+        mutation_patience: number of non-improving steps before mutation
         return: the pareto set of the generated samples
         """
+        if T < 1:
+            raise ValueError("T must be at least 1")
+        if not 0.0 <= crossover_strength <= 1.0:
+            raise ValueError("crossover_strength must be in [0, 1]")
+        if not 0.0 <= mutation_rate <= 1.0:
+            raise ValueError("mutation_rate must be in [0, 1]")
+
         all_x = self.task.input_x.copy()
         all_y = self.task.input_y.copy()
         xl = self.task.xl.copy()
@@ -611,18 +672,9 @@ class ParetoFlow:
         # Obtain objectives weights and the number of samples we want to generate
         # shape: (batch_size, len(classifiers))
         objectives_weights, batch_size = ParetoFlow._calculate_objectives_weights(
-            len(self.classifiers), num_solutions
+            len(self.classifiers), num_solutions, seed=sobol_seed
         )
-
-        # the pareto set of the generated samples
-        # shape: (batch_size, D)
-        pareto_set = self._initialize_pareto_set(
-            batch_size,
-            objectives_weights=objectives_weights,
-            methods=init_method,
-            all_x=all_x,
-            all_y=all_y,
-        )
+        K = min(max(K, 2), batch_size)
 
         # Calculate the neighborhood of the diverse samples
         # shape: (batch_size, K)
@@ -630,31 +682,6 @@ class ParetoFlow:
             batch_size, objectives_weights, K, distance=distance
         )
 
-        # Calculate the M closest indices for filtering the samples in non-convex cases
-        # shape: (batch_size, M)
-        M = len(self.classifiers) + 1
-        all_m_closest_indices = ParetoFlow._all_neighborhood_indices(
-            batch_size, objectives_weights, M, distance=distance
-        )
-
-        # shape: (batch_size, M, len(classifiers))
-        m_closest_objectives_weights = objectives_weights[all_m_closest_indices]
-        # shapeL (batch_size * M, 1)
-        m_closest_angles = ParetoFlow._calculate_angles(
-            m_closest_objectives_weights.view(batch_size * M, len(self.classifiers)),
-            objectives_weights.repeat_interleave(
-                M, dim=0
-            ),  # shape: (batch_size, 1, len(classifiers))
-        )
-        m_closest_angles = m_closest_angles.view(batch_size, M, 1)
-        # shape: (batch_size, 1)
-        # #We find the M closest angles but include the angle with itself,
-        # so we divide by len(classifiers) to get the average angle
-        # because the angle with itself is 0
-        phi = 2 * m_closest_angles.sum(dim=1) / len(self.classifiers)
-
-        # Algorithm 1 in the paper
-        # go step-by-step to x_1 (data)
         ts, delta_t = ParetoFlow._get_ts_and_delta_t(
             T, t_threshold=t_threshold, adaptive=adaptive
         )
@@ -662,182 +689,156 @@ class ParetoFlow:
         # Precompute lower bound and upper bound for the repair method
         if xl is not None and xu is not None:
             # shape: (D)
-            xl = torch.from_numpy(
-                xl
-            ).squeeze()  # Add squeeze to remove the first dimension of size 1
-            # shape: (batch_size * O, D)
-            xl = xl.unsqueeze(0).repeat(batch_size * O, 1)
-            # shape: (batch_size * O, D)
-            xl = xl.to(device).type(torch.float32)
-            # shape: (D)
-            xu = torch.from_numpy(
-                xu
-            ).squeeze()  # Add squeeze to remove the first dimension of size 1
-            # shape: (batch_size * O, D)
-            xu = xu.unsqueeze(0).repeat(batch_size * O, 1)
-            # shape: (batch_size * O, D)
-            xu = xu.to(device).type(torch.float32)
-            need_repair = True
+            if self.task.is_discrete:
+                need_repair = False
+                xl = None
+                xu = None
+            else:
+                if self.task.normalize_x:
+                    if self.task.normalization_method == "z_score":
+                        xl = (xl - self.task.x_mean) / self.task.x_std
+                        xu = (xu - self.task.x_mean) / self.task.x_std
+                    elif self.task.normalization_method == "min_max":
+                        scale = self.task.x_max - self.task.x_min
+                        xl = (xl - self.task.x_min) / scale
+                        xu = (xu - self.task.x_min) / scale
+                xl = torch.as_tensor(xl, device=device, dtype=torch.float32).squeeze()
+                xu = torch.as_tensor(xu, device=device, dtype=torch.float32).squeeze()
+                need_repair = True
         else:
             xl = None
             xu = None
             need_repair = False
 
-        # use tqdm for progress bar
-        with tqdm(total=T, desc="Conditional Sampling", unit="step") as pbar:
-            # sample x_0 first, offspring
-            # shape: (batch_size, D)
-            x_t = self._sample_base(torch.empty(batch_size, self.D)).to(device)
+        ideal_point = torch.as_tensor(
+            np.min(all_y, axis=0), device=device, dtype=torch.float32
+        )
+        crossover = SoftCrossover().to(device)
+        previous_losses = None
+        stagnation = torch.zeros(batch_size, device=device, dtype=torch.long)
+        protected = torch.arange(min(len(self.classifiers), batch_size), device=device)
 
-            # Euler method
-            for t in ts[1:]:
-                # this is x_t + v(x_t, t, y) * delta_t
-                # shape: (batch_size, D)
-                x_t = x_t + self._weighted_conditional_vnet(
-                    x_t,
-                    t - delta_t(t),
-                    weights=objectives_weights,
-                    gamma=gamma,
-                    t_threshold=t_threshold,
-                    delta_t=delta_t(t),
-                ) * delta_t(t)
-                if t < t_threshold:
+        with tqdm(total=T, desc="Evolutionary Flow Sampling", unit="step") as pbar:
+            x_t = self._sample_base(
+                torch.empty(batch_size, self.D, device=device), seed=sobol_seed
+            )
+
+            for step in range(T):
+                t = ts[step].to(device)
+                t_next = ts[step + 1].to(device)
+                t_val = float(t.item())
+                dt = float((t_next - t).item())
+
+                x_for_grad = x_t.detach().requires_grad_(True)
+                with torch.no_grad():
+                    time_embedding = self.time_embedding(t.reshape(1))
+                    v_model = self.vnet(x_for_grad.detach() + time_embedding)
+
+                x_1_hat = (
+                    v_model * (1.0 - (1.0 - self.sigma) * t_val)
+                    + (1.0 - self.sigma) * x_for_grad
+                )
+                if need_repair:
+                    x_1_hat = torch.clamp(x_1_hat, xl, xu)
+
+                predicted_costs = torch.cat(
+                    [classifier(x_1_hat) for classifier in self.classifiers], dim=1
+                )
+                deviation = torch.abs(predicted_costs - ideal_point)
+                tch_loss = torch.max(
+                    objectives_weights * deviation, dim=1
+                ).values
+                grad_x = torch.autograd.grad(tch_loss.sum(), x_for_grad)[0]
+                grad_scale = grad_x.norm(dim=1, keepdim=True).clamp_min(1e-8)
+                grad_x = grad_x / grad_scale
+
+                lambda_t = gamma * (float(t_next.item()) ** 2)
+                v_guided = v_model - lambda_t * grad_x
+                with torch.no_grad():
+                    blend = crossover_strength * t_val
+                    v_guided = crossover(
+                        v_guided,
+                        tch_loss.detach(),
+                        neighborhood_indices,
+                        blend=blend,
+                    )
+
+                    current_losses = tch_loss.detach()
+                    if previous_losses is not None:
+                        improved = current_losses < previous_losses - 1e-4
+                        stagnation = torch.where(
+                            improved, torch.zeros_like(stagnation), stagnation + 1
+                        )
+
+                        candidates = torch.where(stagnation >= mutation_patience)[0]
+                        if protected.numel():
+                            candidates = candidates[
+                                ~torch.isin(candidates, protected)
+                            ]
+                        max_mutations = max(
+                            1, int(math.ceil(mutation_rate * batch_size))
+                        )
+                        if candidates.numel() > max_mutations:
+                            order = torch.argsort(
+                                current_losses[candidates], descending=True
+                            )
+                            candidates = candidates[order[:max_mutations]]
+
+                        for index in candidates.tolist():
+                            neighbors = neighborhood_indices[index]
+                            donor = neighbors[
+                                torch.argmin(current_losses[neighbors])
+                            ]
+                            mutated = objectives_weights[donor].clone()
+                            mutated += mutation_scale * torch.randn_like(mutated)
+                            mutated = mutated.clamp_min(1e-6)
+                            objectives_weights[index] = mutated / mutated.sum()
+                            stagnation[index] = 0
+
+                        if candidates.numel():
+                            neighborhood_indices = (
+                                ParetoFlow._all_neighborhood_indices(
+                                    batch_size,
+                                    objectives_weights,
+                                    K,
+                                    distance=distance,
+                                )
+                            )
+                    previous_losses = current_losses
+
+                    x_t = x_t + v_guided * dt
                     if need_repair:
                         x_t = self._repair_boundary(
                             x_t,
-                            t,
-                            xl[0].unsqueeze(0).repeat(batch_size, 1),
-                            xu[0].unsqueeze(0).repeat(batch_size, 1),
+                            t_next,
+                            xl.unsqueeze(0).expand(batch_size, -1),
+                            xu.unsqueeze(0).expand(batch_size, -1),
                         )
-                    pbar.update(1)
-                    continue
-
-                # Stochastic Euler method to generate diverse samples
-                # shape: (batch_size, O, D)
-                batch_diverse_samples = x_t.unsqueeze(1).repeat(1, O, 1)
-                # shape: (batch_size, O, D)
-                batch_diverse_samples = batch_diverse_samples + g_t * torch.randn_like(
-                    batch_diverse_samples
-                ) * torch.sqrt(delta_t(t))
-
-                # Repair the boundary of the samples
-                if need_repair:
-                    # x_t = self.repair_boundary(x_t, t, xl, xu)
-                    batch_diverse_samples = batch_diverse_samples.view(
-                        batch_size * O, self.D
-                    )
-                    batch_diverse_samples = self._repair_boundary(
-                        batch_diverse_samples, t, xl, xu
-                    )
-                    batch_diverse_samples = batch_diverse_samples.view(
-                        batch_size, O, self.D
-                    )
-
-                    # Calculate the scores for the diverse samples
-                    # shape: (batch_size, O, len(classifiers))
-                    scores, merged_samples_x_1 = self._calculate_scores(
-                        batch_size,
-                        t,
-                        O,
-                        batch_diverse_samples,
-                        need_repair=True,
-                        xl=xl,
-                        xu=xu,
-                    )
-                else:
-                    scores, merged_samples_x_1 = self._calculate_scores(
-                        batch_size, t, O, batch_diverse_samples
-                    )
-
-                # Calculate the scores for the neighborhood samples
-                # Filter the samples to avoid non-convexity as eq 11 in the paper
-
-                # shape: (batch_size, K, O, len(classifiers))
-                neighborhood_scores = scores[neighborhood_indices]
-                # shape: (batch_size, K * O, len(classifiers))
-                neighborhood_scores = neighborhood_scores.view(
-                    batch_size, K * O, len(self.classifiers)
-                )
-
-                # Calculate the angles between the predicted scores and the i-th objective weights
-                # shape: (batch_size, K * O, 1)
-                angles = ParetoFlow._calculate_angles(
-                    neighborhood_scores.view(batch_size * K * O, len(self.classifiers)),
-                    objectives_weights.repeat_interleave(K * O, dim=0),
-                )
-                angles = angles.view(batch_size, K * O, 1)
-
-                # Filter out the samples whose angles are larger than phi_i, find the indices
-                # shape: (batch_size, K * O, 1)
-                angle_filter_mask = ParetoFlow._get_angle_filter_mask(
-                    angles, phi, batch_size
-                )
-
-                # Calculate weighted sum of the scores using the i-th objective weights
-                # shape: (batch_size, K * O, len(classifiers))
-                weighted_scores = neighborhood_scores * objectives_weights.unsqueeze(
-                    1
-                ).repeat_interleave(K * O, dim=1)
-                # shape: (batch_size, K * O, 1)
-                weighted_scores = weighted_scores.sum(dim=-1).unsqueeze(-1)
-                # shape (batch_size, K * O, 1)
-                weighted_scores[~angle_filter_mask] = float("-inf")
-                # Choose the sample with the highest score as the next offspring
-                # shape: (batch_size)
-                index = torch.argmax(weighted_scores.squeeze(), dim=1)
-
-                # shape: (batch_size, K, O, D)
-                neighborhood_designs = batch_diverse_samples[neighborhood_indices]
-                # shape: (batch_size, K * O, D)
-                neighborhood_designs = neighborhood_designs.view(
-                    batch_size, K * O, self.D
-                )
-                # Use the index to get the next offspring
-                # shape: (batch_size, D)
-                next_offspring = neighborhood_designs[torch.arange(batch_size), index]
-
-                # Update the pareto set. If the new offspring is better
-                # than the i-th solution in the pareto set,
-                # replace the i-th solution with the new offspring
-                for i in range(batch_size):
-                    if weighted_scores[i, index[i]] > pareto_set[i][1]:
-                        # shape: (K, O, D)
-                        candidates = merged_samples_x_1[neighborhood_indices[i]]
-                        # shape: (K * O, D)
-                        candidates = candidates.view(K * O, self.D)
-                        # shape: (D)
-                        pareto_set[i] = (
-                            candidates[index[i]].squeeze(),
-                            weighted_scores[i, index[i]],
-                        )
-                # Update x_t
-                x_t = next_offspring
                 pbar.update(1)
 
-        temp_pareto_set = [pareto_set[i][0] for i in range(batch_size)]
-        # Remove duplicates in the pareto set, because they are not contributing to the hypervolume
-        temp_pareto_set = ParetoFlow._remove_duplicates(temp_pareto_set)
-        assert (
-            len(temp_pareto_set) >= num_solutions
-        ), "Error: The number of solutions in the pareto set is \
-        less than the number of solutions we want to keep"
-        res_x = torch.stack(temp_pareto_set, dim=0).squeeze()
+        res_x = x_t
         res_y = []
         with torch.no_grad():
             for classifier in self.classifiers:
-                res_y.append(-1 * classifier(res_x.to(device)))
-        res_y = torch.stack(res_y, dim=1).squeeze()
+                res_y.append(classifier(res_x.to(device)))
+        res_y = torch.cat(res_y, dim=1)
+
         res_x = res_x.cpu().detach().numpy()
         res_y = res_y.cpu().detach().numpy()
-        # Do a non-dominated sorting to get the pareto set
-        res_x, res_y = get_N_non_dominated_solutions(num_solutions, res_x, res_y)
+
+        # Non-dominated sorting is only needed if a future sampler emits an
+        # oversized population. The current flow emits exactly num_solutions.
+        if len(res_y) > num_solutions:
+            res_x, res_y = get_N_non_dominated_solutions(
+                num_solutions, res_x, res_y
+            )
         visible_masks = np.ones(len(res_y))
         visible_masks[np.where(np.logical_or(np.isinf(res_y), np.isnan(res_y)))[0]] = 0
         visible_masks[np.where(np.logical_or(np.isinf(res_x), np.isnan(res_x)))[0]] = 0
         res_x = res_x[np.where(visible_masks == 1)[0]]
         res_y = res_y[np.where(visible_masks == 1)[0]]
 
-        # Denormalize the data
+        # Denormalize
         if self.task.normalize_x:
             if self.task.normalization_method == "z_score":
                 res_x = z_score_denormalize(res_x, self.task.x_mean, self.task.x_std)
@@ -849,7 +850,7 @@ class ParetoFlow:
             elif self.task.normalization_method == "min_max":
                 res_y = min_max_denormalize(res_y, self.task.y_min, self.task.y_max)
 
-        # Handle the discrete data
+        # Handle discrete data
         if self.task.is_discrete:
             res_x = to_integers(res_x, self.task.num_classes_on_each_position)
 

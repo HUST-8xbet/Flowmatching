@@ -19,6 +19,26 @@ tkwargs = {
     "dtype": torch.float32,
 }
 
+import torch
+import torch.nn as nn
+
+class TimeConditionedPredictor(nn.Module):
+    def __init__(self, input_dim, num_objectives):
+        super().__init__()
+        # Tăng input_dim thêm 1 để nhét biến thời gian 't' vào
+        self.net = nn.Sequential(
+            nn.Linear(input_dim + 1, 512),
+            nn.SiLU(),
+            nn.Linear(512, 512),
+            nn.SiLU(),
+            nn.Linear(512, num_objectives)
+        )
+        
+    def forward(self, x, t):
+
+        x_t = torch.cat([x, t], dim=-1)
+        return self.net(x_t)
+    
 
 class SingleModelBaseTrainer(nn.Module):
     """
@@ -122,7 +142,7 @@ class SingleModelBaseTrainer(nn.Module):
             )
 
             if val_pcc.item() > self.min_pcc:
-                print("🌸 New best epoch! 🌸")
+                print("New best epoch!")
                 self.min_pcc = val_pcc.item()
                 self.model.save(val_pcc=self.min_pcc)
         return statistics
