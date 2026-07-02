@@ -369,6 +369,8 @@ def run_task(args, task_name):
         mutation_rate=args.mutation_rate,
         mutation_scale=args.mutation_scale,
         mutation_patience=args.mutation_patience,
+        cola_conflict_boundary=args.cola_conflict_boundary,
+        cola_conflict_strength=args.cola_conflict_strength,
     )
 
     x_design = recover_designs(x_model, pf_task, meta)
@@ -431,6 +433,24 @@ def main():
     parser.add_argument("--mutation-rate", type=float, default=0.1)
     parser.add_argument("--mutation-scale", type=float, default=0.03)
     parser.add_argument("--mutation-patience", type=int, default=2)
+    parser.add_argument(
+        "--cola-conflict-boundary",
+        type=float,
+        default=0.0,
+        help=(
+            "COLA-style cosine conflict boundary c for neighboring preference "
+            "guidance directions. Directions with cosine < c are corrected."
+        ),
+    )
+    parser.add_argument(
+        "--cola-conflict-strength",
+        type=float,
+        default=0.0,
+        help=(
+            "Strength in [0,1] for COLA-inspired conflict-aware guidance. "
+            "0 disables it and recovers the original EvoFlow sampler."
+        ),
+    )
 
     parser.add_argument("--fm-store-path", default="saved_fm_models/")
     parser.add_argument("--proxies-store-path", default="saved_proxies/")

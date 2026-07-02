@@ -51,6 +51,54 @@ class SoftCrossover(nn.Module):
         return (1.0 - blend) * values + blend * mixed
 
 
+def _cola_conflict_aware_gradients(
+    gradients: torch.Tensor,
+    neighborhood_indices: torch.Tensor,
+    conflict_boundary: float = 0.0,
+    conflict_strength: float = 0.0,
+) -> torch.Tensor:
+    """
+    COLA-inspired conflict-aware objective guidance.
+
+    COLA regularizes value-function updates when the optimization directions
+    induced by two preferences conflict. In EvoFlow we do not have a MORL
+    value-function update, so we adapt the same idea to sampling-time guidance:
+    if the Tchebycheff gradients of nearby preference particles point in
+    conflicting directions, we softly project the current guidance direction
+    toward the conflict boundary before applying the ODE update.
+
+    Args:
+        gradients: normalized per-particle guidance gradients, shape (N, D).
+        neighborhood_indices: KNN indices in preference space, shape (N, K).
+        conflict_boundary: cosine threshold c. Directions with cosine < c are
+            treated as conflicting. c=0 means only obtuse directions conflict.
+        conflict_strength: interpolation strength in [0, 1]. 0 disables this
+            correction and recovers the original EvoFlow guidance.
+    """
+    if conflict_strength <= 0.0:
+        return gradients
+
+    strength = float(max(0.0, min(1.0, conflict_strength)))
+    neighbors = gradients[neighborhood_indices]
+    self_grad = gradients.unsqueeze(1)
+
+    cosine = torch.sum(self_grad * neighbors, dim=-1, keepdim=True)
+    conflict = (float(conflict_boundary) - cosine).clamp_min(0.0)
+    if torch.count_nonzero(conflict).item() == 0:
+        return gradients
+
+    # Boundary projection: for normalized neighbor direction g_j, replacing
+    # g_i by g_i - (cos(g_i,g_j)-c) g_j moves the pairwise cosine toward c.
+    # We average this correction over conflicting preference-neighbors.
+    correction = (conflict * neighbors).sum(dim=1)
+    denom = conflict.sum(dim=1).clamp_min(1e-8)
+    correction = correction / denom
+
+    adjusted = gradients + strength * correction
+    norm = adjusted.norm(dim=1, keepdim=True).clamp_min(1e-8)
+    return adjusted / norm
+
+
 class ParetoFlow:
     """
     This class contains the implementation of the ParetoFlow class,
@@ -634,6 +682,8 @@ class ParetoFlow:
         mutation_rate: float = 0.1,
         mutation_scale: float = 0.03,
         mutation_patience: int = 2,
+        cola_conflict_boundary: float = 0.0,
+        cola_conflict_strength: float = 0.0,
     ) -> List[torch.Tensor]:
         """
         T: the number of steps to generate the samples
@@ -653,6 +703,10 @@ class ParetoFlow:
         mutation_rate: maximum fraction of weights mutated in one step
         mutation_scale: standard deviation of weight mutation
         mutation_patience: number of non-improving steps before mutation
+        cola_conflict_boundary: COLA-style cosine boundary c for detecting
+            conflicting objective-guidance directions among preference neighbors
+        cola_conflict_strength: strength of the COLA-style conflict correction.
+            0 disables it and recovers the original EvoFlow sampler
         return: the pareto set of the generated samples
         """
         if T < 1:
@@ -661,6 +715,8 @@ class ParetoFlow:
             raise ValueError("crossover_strength must be in [0, 1]")
         if not 0.0 <= mutation_rate <= 1.0:
             raise ValueError("mutation_rate must be in [0, 1]")
+        if not 0.0 <= cola_conflict_strength <= 1.0:
+            raise ValueError("cola_conflict_strength must be in [0, 1]")
 
         all_x = self.task.input_x.copy()
         all_y = self.task.input_y.copy()
@@ -751,6 +807,12 @@ class ParetoFlow:
                 grad_x = torch.autograd.grad(tch_loss.sum(), x_for_grad)[0]
                 grad_scale = grad_x.norm(dim=1, keepdim=True).clamp_min(1e-8)
                 grad_x = grad_x / grad_scale
+                grad_x = _cola_conflict_aware_gradients(
+                    grad_x,
+                    neighborhood_indices,
+                    conflict_boundary=cola_conflict_boundary,
+                    conflict_strength=cola_conflict_strength,
+                )
 
                 lambda_t = gamma * (float(t_next.item()) ** 2)
                 v_guided = v_model - lambda_t * grad_x
